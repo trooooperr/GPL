@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import { X, Users, UserCheck } from "lucide-react";
+import { getTeamSquadLimit } from "@/lib/constants";
 
-export default function TeamsGrid({ teams = [] }) {
+export default function TeamsGrid({ teams = [], settings = {} }) {
   const [selectedTeam, setSelectedTeam] = useState(null);
 
   return (
@@ -106,7 +107,11 @@ export default function TeamsGrid({ teams = [] }) {
                     <span className="text-xs font-bold text-[#081a36]">Registered Squad</span>
                   </div>
                   <span className="text-[11px] sm:text-xs font-bold font-mono px-2.5 py-1 rounded-lg bg-[#059669] text-white whitespace-nowrap shrink-0 shadow-sm">
-                    {selectedTeam.memberDetails ? selectedTeam.memberDetails.length : (selectedTeam.members ? selectedTeam.members.length : 0)} / 15 Players
+                    {(() => {
+                      const squadCount = selectedTeam.memberDetails ? selectedTeam.memberDetails.length : (selectedTeam.members ? selectedTeam.members.length : 0);
+                      const limit = selectedTeam.effectiveMaxPlayers !== undefined ? selectedTeam.effectiveMaxPlayers : getTeamSquadLimit(selectedTeam, settings);
+                      return limit !== null ? `${squadCount} / ${limit} Players` : `${squadCount} Players`;
+                    })()}
                   </span>
                 </div>
 

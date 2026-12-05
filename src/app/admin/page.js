@@ -46,7 +46,7 @@ import {
   Award
 } from "lucide-react";
 import QRCode from "qrcode";
-import { INITIAL_RULES, INITIAL_FAQS, INITIAL_AWARDS } from "@/lib/constants";
+import { INITIAL_RULES, INITIAL_FAQS, INITIAL_AWARDS, getTeamSquadLimit } from "@/lib/constants";
 import PlayerRegistrationCard, { renderPlayerCardToDataUrl } from "@/components/PlayerRegistrationCard";
 
 function InstagramIcon({ className = "w-4 h-4" }) {
@@ -58,6 +58,9 @@ function InstagramIcon({ className = "w-4 h-4" }) {
     </svg>
   );
 }
+
+// Tracks in-flight per-team limit update requests so rapid Draft confirmation waits cleanly
+const pendingTeamLimitUpdates = new Map();
 
 export default function AdminDashboard() {
   const router = useRouter();
@@ -77,10 +80,16 @@ export default function AdminDashboard() {
     registrationFee: 0,
     maxCapacity: 200,
     totalDraftPlayers: 150,
+    defaultTeamPurse: 10000000,
+    defaultTeamMaxPlayers: 15,
+    dynamicTeamSize: false,
     adminEmail: "goregoanpremierleague04@gmail.com",
     registrationDeadline: "2026-11-28T09:00",
     registrationOpen: true
   });
+  const [applySquadPolicyToAll, setApplySquadPolicyToAll] = useState(false);
+  const [savingSquadPolicy, setSavingSquadPolicy] = useState(false);
+  const [draftDefaultTeamMax, setDraftDefaultTeamMax] = useState(15);
   const [sizing, setSizing] = useState(null);
   const [sizingTeamFilter, setSizingTeamFilter] = useState("ALL");
 
@@ -214,7 +223,11 @@ export default function AdminDashboard() {
         });
       }
       if (dataTeams.success) setTeams(dataTeams.teams || []);
-      if (dataSettings.success) setSettings(dataSettings.settings || {});
+      if (dataSettings.success) {
+        const s = dataSettings.settings || {};
+        setSettings(s);
+        setDraftDefaultTeamMax(s.defaultTeamMaxPlayers || 15);
+      }
 
       Promise.all([
         fetch("/api/admin/rules", { cache: "no-store" }).then((r) => r.json()).catch(() => ({})),
@@ -279,7 +292,11 @@ export default function AdminDashboard() {
           }
 
           if (dataTeams.success) setTeams(dataTeams.teams || []);
-          if (dataSettings.success) setSettings(dataSettings.settings || {});
+          if (dataSettings.success) {
+            const s = dataSettings.settings || {};
+            setSettings(s);
+            setDraftDefaultTeamMax(s.defaultTeamMaxPlayers || 15);
+          }
 
           // Stop loading spinner immediately once primary dashboard is ready
           setLoading(false);
@@ -593,6 +610,10 @@ export default function AdminDashboard() {
 
     // 2. Perform background DB update without blocking UI
     try {
+      if (cleanTeamId && pendingTeamLimitUpdates.has(cleanTeamId)) {
+        await pendingTeamLimitUpdates.get(cleanTeamId).catch(() => {});
+      }
+
       let newCardDataUrl = null;
       if (cleanTeamId && targetPlayer) {
         try {
@@ -681,19 +702,142 @@ export default function AdminDashboard() {
   };
 
   // --- SETTINGS SAVE ---
+  const getSquadLimit = (team) => getTeamSquadLimit(team, settings);
+
+  const handleQuickUpdateTeamLimit = async (teamId, newMaxPlayers) => {
+    const prevTeams = teams;
+    const targetTeam = teams.find((t) => t.id === teamId);
+    const resolvedNextLimit = getTeamSquadLimit({ maxPlayers: newMaxPlayers }, settings);
+
+    setTeams((prev) =>
+      prev.map((t) =>
+        t.id === teamId
+          ? { ...t, maxPlayers: newMaxPlayers, effectiveMaxPlayers: resolvedNextLimit }
+          : t
+      )
+    );
+
+    const msgLabel =
+      newMaxPlayers === 0
+        ? "Dynamic / Unlimited"
+        : newMaxPlayers === null
+        ? `Default (${settings.dynamicTeamSize ? "Dynamic" : (settings.defaultTeamMaxPlayers || 15)})`
+        : `${newMaxPlayers} Players`;
+    showToast(`${targetTeam?.name || "Team"} squad limit set to ${msgLabel}!`, "success");
+
+    const reqPromise = (async () => {
+      try {
+        const res = await fetch("/api/admin/teams", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "updateLimit", teamId, maxPlayers: newMaxPlayers }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          setTeams(prevTeams);
+          showToast(data.error || "Failed to update team limit", "error");
+        } else if (data.teams) {
+          setTeams(data.teams);
+        }
+      } catch (err) {
+        setTeams(prevTeams);
+        showToast("Failed to update team limit: " + err.message, "error");
+      } finally {
+        if (pendingTeamLimitUpdates.get(teamId) === reqPromise) {
+          pendingTeamLimitUpdates.delete(teamId);
+        }
+      }
+    })();
+
+    pendingTeamLimitUpdates.set(teamId, reqPromise);
+    await reqPromise;
+  };
+
+  const handleResetAllTeamLimits = async () => {
+    const prevTeams = teams;
+    setSavingSquadPolicy(true);
+    try {
+      const res = await fetch("/api/admin/teams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "resetAllLimits" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.teams) setTeams(data.teams);
+        showToast("All teams reset to follow the global squad limit setting!", "success");
+      } else {
+        setTeams(prevTeams);
+        showToast(data.error || "Failed to reset team limits", "error");
+      }
+    } catch (err) {
+      setTeams(prevTeams);
+      showToast("Failed to reset team limits: " + err.message, "error");
+    } finally {
+      setSavingSquadPolicy(false);
+    }
+  };
+
+  const handleSaveGlobalSquadPolicy = async (nextDynamic, nextDefaultMax, resetAllCustom = false) => {
+    setSavingSquadPolicy(true);
+    const sanitizedDefault = Math.max(1, parseInt(nextDefaultMax, 10) || 15);
+    const updatedPayload = {
+      ...settings,
+      dynamicTeamSize: Boolean(nextDynamic),
+      defaultTeamMaxPlayers: sanitizedDefault,
+      _applySquadPolicyToAllTeams: Boolean(resetAllCustom)
+    };
+    try {
+      const res = await fetch("/api/admin/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updatedPayload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setSettings(data.settings);
+        setDraftDefaultTeamMax(data.settings?.defaultTeamMaxPlayers || sanitizedDefault);
+        const resTeams = await fetch("/api/admin/teams", { cache: "no-store" });
+        const dataTeams = await resTeams.json().catch(() => ({}));
+        if (dataTeams.success && dataTeams.teams) {
+          setTeams(dataTeams.teams);
+        }
+        showToast(
+          data.settings?.dynamicTeamSize
+            ? "Global team limit switched to Dynamic / Unlimited!"
+            : `Global default team limit updated to ${data.settings?.defaultTeamMaxPlayers || sanitizedDefault} players!`,
+          "success"
+        );
+      } else {
+        showToast(data.error || "Failed to update squad limit settings", "error");
+      }
+    } catch (err) {
+      showToast("Failed to update squad settings: " + err.message, "error");
+    } finally {
+      setSavingSquadPolicy(false);
+    }
+  };
+
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     setSavingSettings(true);
     setSettingsMsg("");
     try {
+      const sanitizedDefaultMax = Math.max(1, parseInt(settings.defaultTeamMaxPlayers, 10) || 15);
       const res = await fetch("/api/admin/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settings),
+        body: JSON.stringify({
+          ...settings,
+          defaultTeamMaxPlayers: sanitizedDefaultMax,
+          _applySquadPolicyToAllTeams: applySquadPolicyToAll
+        }),
       });
       const data = await res.json();
       if (data.success) {
         setSettings(data.settings);
+        setDraftDefaultTeamMax(data.settings?.defaultTeamMaxPlayers || sanitizedDefaultMax);
+        setApplySquadPolicyToAll(false);
         if (data.settings?.maxCapacity) {
           const cap = Number(data.settings.maxCapacity);
           setStats((prev) => ({
@@ -703,19 +847,13 @@ export default function AdminDashboard() {
             remainingSlots: Math.max(0, cap - (prev?.approved || 0))
           }));
         }
-        if (data.settings?.defaultTeamPurse) {
-          const newPurse = Number(data.settings.defaultTeamPurse);
-          setTeams((prev) =>
-            prev.map((t) => {
-              const spent = t.spentPurse || 0;
-              return {
-                ...t,
-                initialPurse: newPurse,
-                remainingPurse: Math.max(0, newPurse - spent)
-              };
-            })
-          );
-        }
+        // Reload populated teams so purse and effective squad limits stay 100% synced
+        fetch("/api/admin/teams", { cache: "no-store" })
+          .then((r) => r.json())
+          .then((tData) => {
+            if (tData.success && tData.teams) setTeams(tData.teams);
+          })
+          .catch(() => {});
         setSettingsMsg("Settings & Tournament configuration updated successfully!");
         setTimeout(() => setSettingsMsg(""), 3000);
       }
@@ -770,14 +908,21 @@ export default function AdminDashboard() {
   const handleSaveTeam = async (e) => {
     e.preventDefault();
     setSavingTeam(true);
+    const normalizedTeam = {
+      ...editTeam,
+      maxPlayers:
+        editTeam.maxPlayers === ""
+          ? Number(settings.defaultTeamMaxPlayers) || 15
+          : editTeam.maxPlayers
+    };
     try {
       const res = await fetch("/api/admin/teams", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: editTeam.id ? "update" : "create",
-          teamId: editTeam.id,
-          teamData: editTeam
+          action: normalizedTeam.id ? "update" : "create",
+          teamId: normalizedTeam.id,
+          teamData: normalizedTeam
         }),
       });
       const data = await res.json();
@@ -1380,6 +1525,25 @@ export default function AdminDashboard() {
     }
 
     const idsToAssign = eligiblePlayers.map((p) => p.id);
+    const targetTeam = teams.find((t) => t.id === cleanTeamId);
+
+    if (cleanTeamId && targetTeam) {
+      const teamLimit = getSquadLimit(targetTeam);
+      if (teamLimit !== null) {
+        const currentInTarget = players.filter(
+          (p) => p.teamId === cleanTeamId && !idsToAssign.includes(p.id)
+        ).length;
+        const slotsLeft = Math.max(0, teamLimit - currentInTarget);
+        if (idsToAssign.length > slotsLeft) {
+          showToast(
+            `Only ${slotsLeft} slot(s) remaining in ${targetTeam.name} (Max: ${teamLimit}). Increase the team limit or make it Dynamic.`,
+            "error"
+          );
+          return;
+        }
+      }
+    }
+
     const prevPlayers = players;
     const prevTeams = teams;
 
@@ -1390,13 +1554,12 @@ export default function AdminDashboard() {
       prev.map((t) => {
         const without = (t.members || []).filter((mid) => !idsToAssign.includes(mid));
         if (cleanTeamId && t.id === cleanTeamId) {
-          return { ...t, members: [...without, ...idsToAssign].slice(0, 15) };
+          return { ...t, members: [...without, ...idsToAssign] };
         }
         return { ...t, members: without };
       })
     );
     setSelectedIds([]);
-    const targetTeam = teams.find((t) => t.id === cleanTeamId);
     showToast(
       cleanTeamId
         ? `${idsToAssign.length} players assigned to ${targetTeam?.name || "team"}!${rejectedCount > 0 ? ` (${rejectedCount} rejected players skipped)` : ""}`
@@ -1405,6 +1568,9 @@ export default function AdminDashboard() {
     );
 
     try {
+      if (cleanTeamId && pendingTeamLimitUpdates.has(cleanTeamId)) {
+        await pendingTeamLimitUpdates.get(cleanTeamId).catch(() => {});
+      }
       const res = await fetch("/api/admin/teams", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2032,11 +2198,15 @@ export default function AdminDashboard() {
                             className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
                           >
                             <option value="">— Unassigned (Auction Pool) —</option>
-                            {teams.map((t, tIdx) => (
-                              <option key={t.id || tIdx} value={t.id}>
-                                {t.name} ({t.shortCode})
-                              </option>
-                            ))}
+                            {teams.map((t, tIdx) => {
+                              const tCount = players.filter((pl) => pl.teamId === t.id).length;
+                              const tLimit = getSquadLimit(t);
+                              return (
+                                <option key={t.id || tIdx} value={t.id}>
+                                  {t.name} ({t.shortCode}) [{tCount}/{tLimit !== null ? tLimit : "∞"}]
+                                </option>
+                              );
+                            })}
                           </select>
                           {player.teamId && (
                             <div className="flex items-center justify-between px-2 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px]">
@@ -2286,11 +2456,15 @@ export default function AdminDashboard() {
                                     className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-[#0041b9] shadow-xs"
                                   >
                                     <option value="">— Unassigned (Auction Pool) —</option>
-                                    {teams.map((t, tIdx) => (
-                                      <option key={t.id || tIdx} value={t.id}>
-                                        {t.name}
-                                      </option>
-                                    ))}
+                                    {teams.map((t, tIdx) => {
+                                      const tCount = players.filter((pl) => pl.teamId === t.id).length;
+                                      const tLimit = getSquadLimit(t);
+                                      return (
+                                        <option key={t.id || tIdx} value={t.id}>
+                                          {t.name} ({tCount}/{tLimit !== null ? tLimit : "∞"})
+                                        </option>
+                                      );
+                                    })}
                                   </select>
                                   {player.teamId && (
                                     <div className="flex items-center gap-1.5 text-[11px]">
@@ -2554,10 +2728,19 @@ export default function AdminDashboard() {
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-lg sm:text-xl font-bold text-[#081a36]">Tournament Teams &amp; Squads</h2>
-                <p className="text-xs text-slate-500">Manage 10 tournament teams, owners, captains, and auction allocations</p>
+                <p className="text-xs text-slate-500">Manage {teams.length} tournament teams, owners, captains, dynamic squad limits, and auction allocations</p>
               </div>
               <button
-                onClick={() => setEditTeam({ name: "", shortCode: "", owner: "", captain: "", logo: "", themeColor: "#0041b9" })}
+                onClick={() => setEditTeam({
+                  name: "",
+                  shortCode: "",
+                  owner: "",
+                  captain: "",
+                  logo: "",
+                  themeColor: "#0041b9",
+                  initialPurse: settings.defaultTeamPurse || 10000000,
+                  maxPlayers: null
+                })}
                 className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#0041b9] hover:bg-[#003399] text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
@@ -2565,9 +2748,127 @@ export default function AdminDashboard() {
               </button>
             </div>
 
+            {/* Global Dynamic Team Limit Policy Control Bar */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-extrabold text-[#081a36] uppercase tracking-wider">
+                    Global Squad Size Setting
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                    settings.dynamicTeamSize
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      : "bg-blue-50 text-[#0041b9] border-blue-200"
+                  }`}>
+                    {settings.dynamicTeamSize
+                      ? "Dynamic / Unlimited (No Fixed Cap)"
+                      : `Default: ${settings.defaultTeamMaxPlayers || 15} Players / Team`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Set a global default player limit (default 15) or switch all default teams to Dynamic (unlimited). You can still increase or customize any team individually below using <strong>+1</strong> or <strong>Edit</strong>.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200">
+                  <button
+                    type="button"
+                    disabled={savingSquadPolicy}
+                    onClick={() => handleSaveGlobalSquadPolicy(false, settings.defaultTeamMaxPlayers || 15)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      !settings.dynamicTeamSize
+                        ? "bg-white text-[#081a36] shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Fixed Default
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSquadPolicy}
+                    onClick={() => handleSaveGlobalSquadPolicy(true, settings.defaultTeamMaxPlayers || 15)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      settings.dynamicTeamSize
+                        ? "bg-emerald-600 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    ∞ Dynamic (No Limit)
+                  </button>
+                </div>
+
+                {!settings.dynamicTeamSize && (
+                  <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl p-1">
+                    <button
+                      type="button"
+                      onClick={() => setDraftDefaultTeamMax((prev) => Math.max(1, (parseInt(prev, 10) || 15) - 1))}
+                      className="w-7 h-7 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <input
+                      type="number"
+                      min="1"
+                      max="500"
+                      value={draftDefaultTeamMax}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === "") {
+                          setDraftDefaultTeamMax("");
+                        } else {
+                          const parsed = parseInt(raw, 10);
+                          if (!isNaN(parsed)) setDraftDefaultTeamMax(Math.min(500, Math.max(1, parsed)));
+                        }
+                      }}
+                      onBlur={() => {
+                        if (draftDefaultTeamMax === "" || Number(draftDefaultTeamMax) < 1) {
+                          setDraftDefaultTeamMax(settings.defaultTeamMaxPlayers || 15);
+                        }
+                      }}
+                      className="w-12 text-center font-mono font-bold text-xs text-slate-900 bg-transparent outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setDraftDefaultTeamMax((prev) => Math.min(500, (parseInt(prev, 10) || 15) + 1))}
+                      className="w-7 h-7 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSquadPolicy}
+                      onClick={() => handleSaveGlobalSquadPolicy(false, draftDefaultTeamMax || settings.defaultTeamMaxPlayers || 15)}
+                      className={`px-2.5 py-1.5 rounded-lg text-white text-[11px] font-bold cursor-pointer disabled:opacity-60 ${
+                        Number(draftDefaultTeamMax) !== Number(settings.defaultTeamMaxPlayers || 15)
+                          ? "bg-amber-600 hover:bg-amber-700 animate-pulse"
+                          : "bg-[#0041b9] hover:bg-[#003399]"
+                      }`}
+                    >
+                      {savingSquadPolicy ? "Saving..." : "Apply"}
+                    </button>
+                  </div>
+                )}
+
+                {teams.some((t) => t.maxPlayers !== null && t.maxPlayers !== undefined) && (
+                  <button
+                    type="button"
+                    disabled={savingSquadPolicy}
+                    onClick={handleResetAllTeamLimits}
+                    className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold border border-slate-200 cursor-pointer"
+                    title="Clear custom per-team overrides so all teams follow the global default setting"
+                  >
+                    Reset Custom Teams
+                  </button>
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
               {teams.map((team) => {
-                const memberCount = team.members ? team.members.length : 0;
+                const assignedCount = players.filter((p) => p.teamId === team.id).length;
+                const teamLimit = getSquadLimit(team);
+                const isCustomLimit = team.maxPlayers === 0 || (typeof team.maxPlayers === "number" && team.maxPlayers > 0);
                 return (
                   <div
                     key={team.id}
@@ -2616,11 +2917,34 @@ export default function AdminDashboard() {
                         <span className="text-slate-400">Captain:</span>
                         <span className="font-bold text-slate-700">{team.captain || "N/A"}</span>
                       </div>
-                      <div className="flex justify-between pt-1 border-t border-slate-200">
-                        <span className="text-slate-400">Squad:</span>
-                        <span className="font-mono font-bold text-[#0041b9] flex items-center gap-1">
-                          <span>{players.filter((p) => p.teamId === team.id).length} / 15 Players</span>
+                      <div className="flex justify-between items-center pt-1 border-t border-slate-200 gap-2">
+                        <span className="text-slate-400">
+                          Squad{" "}
+                          <span className="text-[10px] font-semibold">
+                            ({team.maxPlayers === 0 ? "∞ Unlimited" : isCustomLimit ? "Custom" : settings.dynamicTeamSize ? "∞ Dynamic" : "Default"})
+                          </span>
+                          :
                         </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`font-mono font-bold ${
+                            teamLimit !== null && assignedCount >= teamLimit ? "text-amber-600" : "text-[#0041b9]"
+                          }`}>
+                            {teamLimit !== null ? `${assignedCount} / ${teamLimit} Players` : `${assignedCount} / ∞ Dynamic`}
+                          </span>
+                          {teamLimit !== null && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleQuickUpdateTeamLimit(team.id, teamLimit + 1);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-blue-100 hover:bg-blue-200 text-[#0041b9] text-[10px] font-black cursor-pointer transition-colors"
+                              title={`Increase max players for ${team.name} to ${teamLimit + 1}`}
+                            >
+                              +1
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="flex justify-between text-[11px] pt-1 border-t border-slate-200">
                         <span className="text-slate-400">Total Purse:</span>
@@ -2902,7 +3226,12 @@ export default function AdminDashboard() {
                             </div>
 
                             <span className="px-2.5 py-1 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold whitespace-nowrap">
-                              {teamSoldPlayers.length}/15 Players
+                              {(() => {
+                                const tLimit = getSquadLimit(team);
+                                return tLimit !== null
+                                  ? `${teamSoldPlayers.length}/${tLimit} Players`
+                                  : `${teamSoldPlayers.length} Players (Dynamic)`;
+                              })()}
                             </span>
                           </div>
                         </div>
@@ -3131,6 +3460,93 @@ export default function AdminDashboard() {
                     Default auction purse budget (Current: ₹{Number(settings.defaultTeamPurse || 10000000).toLocaleString("en-IN")}).
                   </p>
                 </div>
+              </div>
+
+              {/* Dynamic Team Squad Size Policy */}
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                      Team Squad Size &amp; Dynamic Player Limit
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Choose whether teams use a configurable default player limit (default 15) or allow dynamic / unlimited squad sizes. Individual teams can still be increased or overridden in Franchises &amp; Squads.
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-white p-1 border border-slate-200 shrink-0 self-start">
+                    <button
+                      type="button"
+                      onClick={() => setSettings({ ...settings, dynamicTeamSize: false })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        !settings.dynamicTeamSize
+                          ? "bg-[#0041b9] text-white shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Fixed Default
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSettings({ ...settings, dynamicTeamSize: true })}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        settings.dynamicTeamSize
+                          ? "bg-emerald-600 text-white shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Dynamic / No Limit
+                    </button>
+                  </div>
+                </div>
+
+                {!settings.dynamicTeamSize ? (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      Default Max Players Per Team
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="500"
+                      required
+                      value={settings.defaultTeamMaxPlayers !== undefined ? settings.defaultTeamMaxPlayers : 15}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === "") {
+                          setSettings({ ...settings, defaultTeamMaxPlayers: "" });
+                        } else {
+                          const parsed = parseInt(raw, 10);
+                          if (!isNaN(parsed)) {
+                            setSettings({ ...settings, defaultTeamMaxPlayers: Math.min(500, Math.max(1, parsed)) });
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (settings.defaultTeamMaxPlayers === "" || Number(settings.defaultTeamMaxPlayers) < 1) {
+                          setSettings((prev) => ({ ...prev, defaultTeamMaxPlayers: 15 }));
+                        }
+                      }}
+                      className="w-full sm:w-56 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-900 focus:ring-2 focus:ring-[#0041b9]"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Default squad cap for each franchise team unless customized per team (Current default: {settings.defaultTeamMaxPlayers || 15} players).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold">
+                    Dynamic Mode Enabled: Teams using the default setting have no fixed player cap and can draft players freely within their auction purse.
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={applySquadPolicyToAll}
+                    onChange={(e) => setApplySquadPolicyToAll(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-[#0041b9] focus:ring-[#0041b9] cursor-pointer"
+                  />
+                  <span>Also apply this setting to teams that currently have custom per-team player limits</span>
+                </label>
               </div>
 
               {/* About Section Photos Manager */}
@@ -4437,6 +4853,110 @@ export default function AdminDashboard() {
                 </span>
               </div>
 
+              {/* Squad Max Players / Dynamic Limit */}
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="font-bold text-slate-800 text-xs">
+                    Squad Player Limit (Max Players)
+                  </label>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-[#0041b9]">
+                    {editTeam.maxPlayers === 0
+                      ? "∞ Dynamic (Unlimited)"
+                      : editTeam.maxPlayers !== null && editTeam.maxPlayers !== undefined && editTeam.maxPlayers !== 0
+                      ? `Custom: ${editTeam.maxPlayers || (settings.defaultTeamMaxPlayers || 15)} Players`
+                      : `Default (${settings.dynamicTeamSize ? "∞ Dynamic" : `${settings.defaultTeamMaxPlayers || 15} Players`})`}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setEditTeam({ ...editTeam, maxPlayers: null })}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      editTeam.maxPlayers === null || editTeam.maxPlayers === undefined
+                        ? "bg-[#081a36] text-white border-[#081a36] shadow-2xs"
+                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    Default ({settings.dynamicTeamSize ? "∞" : (settings.defaultTeamMaxPlayers || 15)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const currentEff = getSquadLimit(editTeam) || Number(settings.defaultTeamMaxPlayers) || 15;
+                      setEditTeam({ ...editTeam, maxPlayers: currentEff });
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      editTeam.maxPlayers !== null && editTeam.maxPlayers !== undefined && editTeam.maxPlayers !== 0
+                        ? "bg-[#0041b9] text-white border-[#0041b9] shadow-2xs"
+                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    Custom Limit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditTeam({ ...editTeam, maxPlayers: 0 })}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                      editTeam.maxPlayers === 0
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-2xs"
+                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    ∞ Dynamic
+                  </button>
+                </div>
+
+                {editTeam.maxPlayers !== null && editTeam.maxPlayers !== undefined && editTeam.maxPlayers !== 0 && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditTeam({ ...editTeam, maxPlayers: Math.max(1, (parseInt(editTeam.maxPlayers, 10) || 15) - 1) })}
+                      className="w-8 h-8 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-bold text-sm text-slate-700 cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <input
+                      type="number"
+                      min="1"
+                      max="500"
+                      value={editTeam.maxPlayers}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === "") {
+                          setEditTeam({ ...editTeam, maxPlayers: "" });
+                        } else {
+                          const parsed = parseInt(raw, 10);
+                          if (!isNaN(parsed)) {
+                            setEditTeam({ ...editTeam, maxPlayers: Math.min(500, Math.max(1, parsed)) });
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        if (editTeam.maxPlayers === "" || Number(editTeam.maxPlayers) < 1) {
+                          setEditTeam((prev) => prev ? { ...prev, maxPlayers: Number(settings.defaultTeamMaxPlayers) || 15 } : prev);
+                        }
+                      }}
+                      className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-center font-mono font-bold text-sm text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setEditTeam({ ...editTeam, maxPlayers: Math.min(500, (parseInt(editTeam.maxPlayers, 10) || 15) + 1) })}
+                      className="w-8 h-8 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-bold text-sm text-slate-700 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                )}
+
+                {editTeam.id && editTeam.maxPlayers !== "" && typeof editTeam.maxPlayers === "number" && editTeam.maxPlayers > 0 &&
+                  players.filter((p) => p.teamId === editTeam.id).length > editTeam.maxPlayers && (
+                  <p className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                    Note: This team currently has {players.filter((p) => p.teamId === editTeam.id).length} assigned players, which exceeds {editTeam.maxPlayers}. Existing players remain assigned, but new additions will be blocked until increased.
+                  </p>
+                )}
+              </div>
+
               {/* Logo Upload */}
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Team Logo Badge</label>
@@ -4552,7 +5072,11 @@ export default function AdminDashboard() {
             {/* ========================================================================= */}
       {/* MODAL: VIEW TEAM PLAYERS / SQUAD ROSTER */}
       {/* ========================================================================= */}
-      {viewSquadTeam && (
+      {viewSquadTeam && (() => {
+        const activeSquadTeam = teams.find((t) => t.id === viewSquadTeam.id) || viewSquadTeam;
+        const squadPlayers = players.filter((p) => p.teamId === activeSquadTeam.id);
+        const squadLimit = getSquadLimit(activeSquadTeam);
+        return (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-6 shadow-2xl relative max-h-[90vh] flex flex-col space-y-4">
             
@@ -4560,20 +5084,30 @@ export default function AdminDashboard() {
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center gap-3">
                 <div className="w-12 h-12 rounded-xl bg-slate-50 border border-slate-200 p-1 flex items-center justify-center shrink-0">
-                  {viewSquadTeam.logo ? (
-                    <img src={viewSquadTeam.logo} alt={viewSquadTeam.name} className="max-h-full max-w-full object-contain" />
+                  {activeSquadTeam.logo ? (
+                    <img src={activeSquadTeam.logo} alt={activeSquadTeam.name} className="max-h-full max-w-full object-contain" />
                   ) : (
                     <Trophy className="w-6 h-6 text-[#0041b9]" />
                   )}
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-900 text-base sm:text-lg leading-tight">{viewSquadTeam.name}</h3>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
-                    <span className="font-mono font-bold text-blue-600">Code: {viewSquadTeam.shortCode}</span>
+                  <h3 className="font-bold text-slate-900 text-base sm:text-lg leading-tight">{activeSquadTeam.name}</h3>
+                  <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 font-medium">
+                    <span className="font-mono font-bold text-blue-600">Code: {activeSquadTeam.shortCode}</span>
                     <span>•</span>
                     <span className="font-bold text-emerald-700">
-                      {players.filter((p) => p.teamId === viewSquadTeam.id).length} / 15 Players Assigned
+                      {squadPlayers.length} / {squadLimit !== null ? `${squadLimit} Players` : "∞ Dynamic"} Assigned
                     </span>
+                    {squadLimit !== null && (
+                      <button
+                        type="button"
+                        onClick={() => handleQuickUpdateTeamLimit(activeSquadTeam.id, squadLimit + 1)}
+                        className="px-1.5 py-0.5 rounded bg-blue-100 hover:bg-blue-200 text-[#0041b9] text-[10px] font-black cursor-pointer"
+                        title="Increase squad limit by 1"
+                      >
+                        +1 Limit
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4602,37 +5136,35 @@ export default function AdminDashboard() {
               <div>
                 <span className="text-[10px] text-slate-400 font-bold block uppercase">Total Purse</span>
                 <span className="text-xs font-mono font-bold text-slate-800">
-                  {(viewSquadTeam.initialPurse || 10000000).toLocaleString("en-IN")}
+                  {(activeSquadTeam.initialPurse || 10000000).toLocaleString("en-IN")}
                 </span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 font-bold block uppercase">Spent</span>
                 <span className="text-xs font-mono font-bold text-amber-700">
-                  {(viewSquadTeam.spentPurse || 0).toLocaleString("en-IN")}
+                  {(activeSquadTeam.spentPurse || 0).toLocaleString("en-IN")}
                 </span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 font-bold block uppercase">Remaining</span>
                 <span className="text-xs font-mono font-black text-emerald-700">
-                  {(viewSquadTeam.remainingPurse !== undefined ? viewSquadTeam.remainingPurse : Math.max(0, (viewSquadTeam.initialPurse || 10000000) - (viewSquadTeam.spentPurse || 0))).toLocaleString("en-IN")}
+                  {(activeSquadTeam.remainingPurse !== undefined ? activeSquadTeam.remainingPurse : Math.max(0, (activeSquadTeam.initialPurse || 10000000) - (activeSquadTeam.spentPurse || 0))).toLocaleString("en-IN")}
                 </span>
               </div>
             </div>
 
             {/* Squad List */}
             <div className="flex-1 overflow-y-auto py-1 space-y-2 max-h-[55vh] pr-1">
-              {players.filter((p) => p.teamId === viewSquadTeam.id).length === 0 ? (
+              {squadPlayers.length === 0 ? (
                 <div className="text-center py-10 text-slate-400 space-y-2 bg-slate-50 rounded-xl border border-dashed border-slate-200">
                   <Users className="w-8 h-8 mx-auto text-slate-300" />
                   <p className="text-xs font-bold text-slate-600">No players assigned to this team yet.</p>
                   <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
-                    Go to the Registrations tab to assign approved auction pool players to {viewSquadTeam.name}.
+                    Go to the Registrations tab to assign approved auction pool players to {activeSquadTeam.name}.
                   </p>
                 </div>
               ) : (
-                players
-                  .filter((p) => p.teamId === viewSquadTeam.id)
-                  .map((player, idx) => (
+                squadPlayers.map((player, idx) => (
                     <div
                       key={player.id}
                       className="p-3 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between gap-3 text-xs hover:bg-slate-100/80 transition-colors"
@@ -4697,7 +5229,7 @@ export default function AdminDashboard() {
             {/* Footer */}
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
               <div className="text-slate-500 text-[11px]">
-                Owner: <span className="font-bold text-slate-700">{viewSquadTeam.owner || "N/A"}</span> • Captain: <span className="font-bold text-slate-700">{viewSquadTeam.captain || "N/A"}</span>
+                Owner: <span className="font-bold text-slate-700">{activeSquadTeam.owner || "N/A"}</span> • Captain: <span className="font-bold text-slate-700">{activeSquadTeam.captain || "N/A"}</span>
               </div>
               <button
                 type="button"
@@ -4710,7 +5242,8 @@ export default function AdminDashboard() {
 
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* MODAL: REJECT PLAYER WITH REASON */}
@@ -4949,14 +5482,15 @@ export default function AdminDashboard() {
             {(() => {
               const targetTeam = teams.find((t) => t.id === auctionDraftModal.teamId);
               const player = auctionDraftModal.player;
-              const teamMembersCount = (targetTeam?.members || []).filter((m) => m !== player.id).length;
+              const teamMembersCount = players.filter((p) => p.teamId === targetTeam?.id && p.id !== player.id).length;
               const teamRemainingPurse = targetTeam?.remainingPurse !== undefined
                 ? targetTeam.remainingPurse
                 : Math.max(0, (targetTeam?.initialPurse || 100000) - (targetTeam?.spentPurse || 0));
               const currentBid = Math.max(0, Number(auctionDraftModal.soldPrice) || 0);
               const balanceAfterBid = teamRemainingPurse - currentBid;
               const isOverBudget = balanceAfterBid < 0;
-              const isTeamFull = teamMembersCount >= 15;
+              const teamLimit = targetTeam ? getSquadLimit(targetTeam) : (Number(settings.defaultTeamMaxPlayers) || 15);
+              const isTeamFull = teamLimit !== null && teamMembersCount >= teamLimit;
 
               return (
                 <div className="space-y-4 text-xs">
@@ -4985,8 +5519,18 @@ export default function AdminDashboard() {
                       </div>
                       <div>
                         <div className="font-bold text-slate-900">{targetTeam?.name || "Selected Team"}</div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          Squad: {teamMembersCount} / 15 Players
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5 flex-wrap">
+                          <span>Squad: {teamMembersCount} / {teamLimit !== null ? `${teamLimit} Players` : "∞ Dynamic"}</span>
+                          {targetTeam && teamLimit !== null && (
+                            <button
+                              type="button"
+                              onClick={() => handleQuickUpdateTeamLimit(targetTeam.id, teamLimit + 1)}
+                              className="px-1.5 py-0.2 rounded bg-blue-100 hover:bg-blue-200 text-[#0041b9] text-[10px] font-black cursor-pointer"
+                              title="Increase max players for this team by 1"
+                            >
+                              +1
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -5067,10 +5611,30 @@ export default function AdminDashboard() {
                       </p>
                     )}
                     {isTeamFull && (
-                      <p className="text-[11px] text-red-600 font-bold mt-1.5 flex items-center gap-1">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>Warning: Team already has 15 players!</span>
-                      </p>
+                      <div className="mt-2 p-2.5 rounded-lg bg-red-50 border border-red-200 space-y-2">
+                        <p className="text-[11px] text-red-700 font-bold flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>Team already has {teamMembersCount}/{teamLimit} players (Limit reached)!</span>
+                        </p>
+                        {targetTeam && (
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleQuickUpdateTeamLimit(targetTeam.id, teamLimit + 1)}
+                              className="px-2.5 py-1 rounded-lg bg-[#0041b9] hover:bg-[#003399] text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              + Increase Limit to {teamLimit + 1}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleQuickUpdateTeamLimit(targetTeam.id, 0)}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              ∞ Make {targetTeam.shortCode || "Team"} Dynamic
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 

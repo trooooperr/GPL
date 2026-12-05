@@ -100,6 +100,7 @@ const TeamSchema = new mongoose.Schema({
   logo: String,
   themeColor: { type: String, default: "#0041b9" },
   initialPurse: { type: Number, default: 10000000 },
+  maxPlayers: { type: Number, default: null },
   members: [String]
 }, schemaOptions);
 

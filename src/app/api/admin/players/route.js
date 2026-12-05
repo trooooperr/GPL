@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import { verifyAuthCookie } from "@/lib/auth";
 import { sendPlayerStatusEmail, sendTeamAssignmentEmail } from "@/lib/email";
 import { connectToDatabase, MongoRegistration, MongoTeam, MongoSetting, syncRegistrationCounter } from "@/lib/mongodb";
+import { INITIAL_SETTINGS, getTeamSquadLimit } from "@/lib/constants";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -261,6 +263,10 @@ export async function POST(request) {
       }
 
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, count: ids.length, stats }, { headers: NO_CACHE_HEADERS });
     }
 
@@ -270,6 +276,10 @@ export async function POST(request) {
       await MongoTeam.updateMany({}, { $pull: { members: id } });
       await syncRegistrationCounter();
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, deletedId: id, stats }, { headers: NO_CACHE_HEADERS });
     }
 
@@ -279,6 +289,10 @@ export async function POST(request) {
       await MongoTeam.updateMany({}, { $pull: { members: { $in: ids } } });
       await syncRegistrationCounter();
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, count: ids.length, stats }, { headers: NO_CACHE_HEADERS });
     }
 
@@ -319,10 +333,16 @@ export async function POST(request) {
           );
         }
 
-        const team = await MongoTeam.findOne({ id: teamId });
-        if (team && (team.members || []).length >= 15) {
+        const [team, settingDoc, activeCount] = await Promise.all([
+          MongoTeam.findOne({ id: teamId }).lean(),
+          MongoSetting.findOne({ key: "global_settings" }).lean(),
+          MongoRegistration.countDocuments({ teamId, id: { $ne: id } })
+        ]);
+        const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
+        const effectiveMax = getTeamSquadLimit(team, settings);
+        if (team && effectiveMax !== null && activeCount >= effectiveMax) {
           return NextResponse.json(
-            { success: false, error: "Team is full (15/15 players)" },
+            { success: false, error: `Team is full (${activeCount}/${effectiveMax} players)` },
             { status: 400, headers: NO_CACHE_HEADERS }
           );
         }
@@ -342,6 +362,10 @@ export async function POST(request) {
         await MongoRegistration.findOneAndUpdate({ id }, { teamId: null, soldPrice: 0 });
       }
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, id, teamId, stats }, { headers: NO_CACHE_HEADERS });
     }
 
@@ -398,6 +422,10 @@ export async function POST(request) {
       }
 
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, player: mappedUpdated, stats }, { headers: NO_CACHE_HEADERS });
     }
 
@@ -442,6 +470,10 @@ export async function POST(request) {
       }
 
       const stats = await getCalculatedStats();
+      try {
+        revalidatePath("/");
+        revalidatePath("/teams");
+      } catch {}
       return NextResponse.json({ success: true, player: mappedUpdated, stats }, { headers: NO_CACHE_HEADERS });
     }
 

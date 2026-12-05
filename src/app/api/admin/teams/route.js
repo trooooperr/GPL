@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import { verifyAuthCookie } from "@/lib/auth";
 import { connectToDatabase, MongoTeam, MongoRegistration, MongoSetting } from "@/lib/mongodb";
-import { INITIAL_TEAMS } from "@/lib/constants";
+import { INITIAL_TEAMS, INITIAL_SETTINGS, getTeamSquadLimit } from "@/lib/constants";
 import { sendTeamAssignmentEmail } from "@/lib/email";
 
 export const dynamic = "force-dynamic";
@@ -13,10 +14,25 @@ const NO_CACHE_HEADERS = {
   "Expires": "0"
 };
 
+function sanitizeTeamMaxPlayers(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const num = parseInt(val, 10);
+  if (isNaN(num)) return null;
+  if (num <= 0) return 0; // Dynamic / Unlimited
+  return Math.max(1, num);
+}
+
+function safeRevalidatePublic() {
+  try {
+    revalidatePath("/");
+    revalidatePath("/teams");
+  } catch {}
+}
+
 async function getPopulatedTeams() {
   const [mongoTeams, mongoRegs, settingDoc] = await Promise.all([
     MongoTeam.find().lean(),
-    MongoRegistration.find({}, "id name speciality ward tshirtSize soldPrice").lean(),
+    MongoRegistration.find({}, "id name speciality ward tshirtSize soldPrice teamId").lean(),
     MongoSetting.findOne({ key: "global_settings" }).lean()
   ]);
 
@@ -29,16 +45,32 @@ async function getPopulatedTeams() {
   }
   
   const regs = mongoRegs || [];
-  const defaultPurse = Number(settingDoc?.value?.defaultTeamPurse) || 10000000;
+  const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
+  const defaultPurse = Number(settings.defaultTeamPurse) || 10000000;
 
   return rawTeams.map((t) => {
     const initialPurse = typeof t.initialPurse === "number" ? t.initialPurse : defaultPurse;
-    const teamMembers = (t.members || [])
-      .map((mid) => regs.find((r) => r.id === mid))
-      .filter(Boolean);
+
+    // Synchronize active roster from both t.members and r.teamId, ignoring stale deleted IDs
+    const memberMap = new Map();
+    (t.members || []).forEach((mid) => {
+      const found = regs.find((r) => r.id === mid);
+      if (found) memberMap.set(found.id, found);
+    });
+    regs.forEach((r) => {
+      if (r.teamId === t.id) memberMap.set(r.id, r);
+    });
+    const teamMembers = Array.from(memberMap.values());
 
     const spentPurse = teamMembers.reduce((sum, m) => sum + (Number(m.soldPrice) || 0), 0);
     const remainingPurse = Math.max(0, initialPurse - spentPurse);
+    const normalizedMaxPlayers =
+      t.maxPlayers === 0
+        ? 0
+        : typeof t.maxPlayers === "number" && !isNaN(t.maxPlayers) && t.maxPlayers > 0
+        ? t.maxPlayers
+        : null;
+    const effectiveMaxPlayers = getTeamSquadLimit({ ...t, maxPlayers: normalizedMaxPlayers }, settings);
 
     return {
       id: t.id,
@@ -53,7 +85,9 @@ async function getPopulatedTeams() {
       initialPurse,
       spentPurse,
       remainingPurse,
-      members: t.members || [],
+      maxPlayers: normalizedMaxPlayers,
+      effectiveMaxPlayers,
+      members: teamMembers.map((m) => m.id),
       memberDetails: teamMembers.map((r) => ({
         id: r.id,
         name: r.name,
@@ -95,8 +129,6 @@ export async function POST(request) {
 
     // 0. BATCH ASSIGN PLAYERS TO TEAM
     if (action === "batchAssign" && Array.isArray(playerIds) && playerIds.length > 0) {
-      await MongoTeam.updateMany({}, { $pull: { members: { $in: playerIds } } });
-
       if (teamId && teamId !== "unassign" && teamId !== "" && teamId !== "null") {
         // Exclude any rejected players
         const eligiblePlayers = await MongoRegistration.find(
@@ -105,20 +137,44 @@ export async function POST(request) {
         ).lean();
         const eligibleIds = eligiblePlayers.map((p) => p.id);
 
-        const targetTeam = await MongoTeam.findOne({ id: teamId }).lean();
-        const currentMembers = targetTeam?.members || [];
-        const availableSlots = Math.max(0, 15 - currentMembers.length);
-        const toAdd = eligibleIds.slice(0, availableSlots);
-
-        if (toAdd.length > 0) {
-          const numericSoldPrice = Math.max(0, Number(soldPrice) || 0);
-          await MongoTeam.findOneAndUpdate({ id: teamId }, { $addToSet: { members: { $each: toAdd } } });
-          await MongoRegistration.updateMany({ id: { $in: toAdd } }, { $set: { teamId, soldPrice: numericSoldPrice } });
+        if (eligibleIds.length === 0) {
+          return NextResponse.json(
+            { success: false, error: "Selected players are rejected or invalid and cannot be assigned to any team." },
+            { status: 400, headers: NO_CACHE_HEADERS }
+          );
         }
+
+        const [targetTeam, settingDoc, currentCount] = await Promise.all([
+          MongoTeam.findOne({ id: teamId }).lean(),
+          MongoSetting.findOne({ key: "global_settings" }).lean(),
+          MongoRegistration.countDocuments({ teamId, id: { $nin: eligibleIds } })
+        ]);
+        const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
+        const effectiveMax = getTeamSquadLimit(targetTeam, settings);
+
+        if (effectiveMax !== null) {
+          const availableSlots = Math.max(0, effectiveMax - currentCount);
+          if (eligibleIds.length > availableSlots) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: `Only ${availableSlots} slot(s) remaining in ${targetTeam?.name || "team"} (Limit: ${effectiveMax}). Increase team limit or switch to Dynamic.`
+              },
+              { status: 400, headers: NO_CACHE_HEADERS }
+            );
+          }
+        }
+
+        await MongoTeam.updateMany({}, { $pull: { members: { $in: eligibleIds } } });
+        const numericSoldPrice = Math.max(0, Number(soldPrice) || 0);
+        await MongoTeam.findOneAndUpdate({ id: teamId }, { $addToSet: { members: { $each: eligibleIds } } });
+        await MongoRegistration.updateMany({ id: { $in: eligibleIds } }, { $set: { teamId, soldPrice: numericSoldPrice } });
       } else {
+        await MongoTeam.updateMany({}, { $pull: { members: { $in: playerIds } } });
         await MongoRegistration.updateMany({ id: { $in: playerIds } }, { $set: { teamId: null, soldPrice: 0 } });
       }
 
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
     }
@@ -126,26 +182,44 @@ export async function POST(request) {
     // 1. ASSIGN / UNASSIGN PLAYER
     if (action === "assign") {
       if (playerId) {
-        // If a valid teamId is provided, verify player is not rejected
+        // If a valid teamId is provided, verify player is not rejected and check capacity before modifying DB
         if (teamId && teamId !== "unassign" && teamId !== "" && teamId !== "null") {
-          const playerDoc = await MongoRegistration.findOne({ id: playerId }, "paymentStatus").lean();
-          if (playerDoc && playerDoc.paymentStatus === "Rejected") {
+          const [playerDoc, targetTeam, settingDoc, activeCount] = await Promise.all([
+            MongoRegistration.findOne({ id: playerId }, "paymentStatus").lean(),
+            MongoTeam.findOne({ id: teamId }).lean(),
+            MongoSetting.findOne({ key: "global_settings" }).lean(),
+            MongoRegistration.countDocuments({ teamId, id: { $ne: playerId } })
+          ]);
+
+          if (!playerDoc) {
+            return NextResponse.json(
+              { success: false, error: "Player record not found." },
+              { status: 404, headers: NO_CACHE_HEADERS }
+            );
+          }
+
+          if (playerDoc.paymentStatus === "Rejected") {
             return NextResponse.json(
               { success: false, error: "Cannot assign a rejected player to any team." },
               { status: 400, headers: NO_CACHE_HEADERS }
             );
           }
 
-          // First always remove from all teams
-          await MongoTeam.updateMany({}, { $pull: { members: playerId } });
+          const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
+          const effectiveMax = getTeamSquadLimit(targetTeam, settings);
 
-          const targetTeam = await MongoTeam.findOne({ id: teamId }).lean();
-          if (targetTeam && (targetTeam.members || []).length >= 15) {
+          if (targetTeam && effectiveMax !== null && activeCount >= effectiveMax) {
             return NextResponse.json(
-              { success: false, error: "Team squad is full (15/15 players)" },
+              {
+                success: false,
+                error: `Team squad is full (${activeCount}/${effectiveMax} players). Increase the team limit or set it to Dynamic.`
+              },
               { status: 400, headers: NO_CACHE_HEADERS }
             );
           }
+
+          // Safe to move from previous team to target team
+          await MongoTeam.updateMany({}, { $pull: { members: playerId } });
           const numericSoldPrice = Math.max(0, Number(soldPrice) || 0);
           await MongoTeam.findOneAndUpdate({ id: teamId }, { $addToSet: { members: playerId } });
           const updateFields = { teamId, soldPrice: numericSoldPrice };
@@ -169,6 +243,24 @@ export async function POST(request) {
           await MongoRegistration.findOneAndUpdate({ id: playerId }, { teamId: null, soldPrice: 0 });
         }
       }
+      safeRevalidatePublic();
+      const teams = await getPopulatedTeams();
+      return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
+    }
+
+    // 1.2 QUICK UPDATE TEAM SQUAD LIMIT
+    if (action === "updateLimit" && teamId) {
+      const maxPlayers = sanitizeTeamMaxPlayers(body.maxPlayers);
+      await MongoTeam.findOneAndUpdate({ id: teamId }, { $set: { maxPlayers } });
+      safeRevalidatePublic();
+      const teams = await getPopulatedTeams();
+      return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
+    }
+
+    // 1.3 RESET ALL TEAMS TO GLOBAL DEFAULT LIMIT
+    if (action === "resetAllLimits") {
+      await MongoTeam.updateMany({}, { $set: { maxPlayers: null } });
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
     }
@@ -183,6 +275,7 @@ export async function POST(request) {
         }
         await MongoRegistration.findOneAndUpdate({ id: playerId }, updateFields);
       }
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
     }
@@ -193,6 +286,7 @@ export async function POST(request) {
         await MongoTeam.findOneAndDelete({ id: teamId });
         await MongoRegistration.updateMany({ teamId }, { teamId: null });
       }
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, teams }, { headers: NO_CACHE_HEADERS });
     }
@@ -201,8 +295,16 @@ export async function POST(request) {
     if ((action === "update" || teamId) && teamData) {
       const cleanData = { ...teamData };
       delete cleanData._id;
+      delete cleanData.effectiveMaxPlayers;
+      delete cleanData.spentPurse;
+      delete cleanData.remainingPurse;
+      delete cleanData.memberDetails;
+
       if (cleanData.initialPurse !== undefined) {
         cleanData.initialPurse = Math.max(0, Number(cleanData.initialPurse) || 0);
+      }
+      if ("maxPlayers" in cleanData) {
+        cleanData.maxPlayers = sanitizeTeamMaxPlayers(cleanData.maxPlayers);
       }
       if (teamId) {
         await MongoTeam.findOneAndUpdate(
@@ -211,6 +313,7 @@ export async function POST(request) {
           { returnDocument: "after" }
         );
       }
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, team: cleanData, teams }, { headers: NO_CACHE_HEADERS });
     }
@@ -219,6 +322,11 @@ export async function POST(request) {
     if (action === "create" || teamData) {
       const cleanData = { ...teamData };
       delete cleanData._id;
+      delete cleanData.effectiveMaxPlayers;
+      delete cleanData.spentPurse;
+      delete cleanData.remainingPurse;
+      delete cleanData.memberDetails;
+
       if (!cleanData.id) {
         cleanData.id = `team-${Date.now()}`;
       }
@@ -228,7 +336,9 @@ export async function POST(request) {
         const settingDoc = await MongoSetting.findOne({ key: "global_settings" }).lean();
         cleanData.initialPurse = Number(settingDoc?.value?.defaultTeamPurse) || 10000000;
       }
+      cleanData.maxPlayers = "maxPlayers" in cleanData ? sanitizeTeamMaxPlayers(cleanData.maxPlayers) : null;
       await MongoTeam.create(cleanData);
+      safeRevalidatePublic();
       const teams = await getPopulatedTeams();
       return NextResponse.json({ success: true, team: cleanData, teams }, { headers: NO_CACHE_HEADERS });
     }

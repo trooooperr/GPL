@@ -15,6 +15,7 @@ import {
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import CheckStatusModal from "@/components/CheckStatusModal";
+import { getTeamSquadLimit } from "@/lib/constants";
 
 export default function TeamsPortalClient({ teams = [], players = [], settings = {}, initialPool = false }) {
   // Currently selected team ID ('all' for auction pool or team.id)
@@ -108,7 +109,7 @@ export default function TeamsPortalClient({ teams = [], players = [], settings =
           </h1>
 
           <p className="text-sm sm:text-base text-slate-600 leading-relaxed font-normal">
-            10 verified franchise teams competing at Sambhaji Maidan, Goregaon Purv Vidhan Sabha. Select a team below to view official franchise owners, team captain, and verified 15-player squad roster.
+            {teams.length} verified franchise teams competing at Sambhaji Maidan, Goregaon Purv Vidhan Sabha. Select a team below to view official franchise owners, team captain, and verified squad roster.
           </p>
         </div>
 
@@ -123,6 +124,7 @@ export default function TeamsPortalClient({ teams = [], players = [], settings =
             {teams.map((team, idx) => {
               const isSelected = selectedTeamId === team.id;
               const squadCount = players.filter((p) => p.teamId === team.id).length;
+              const teamLimit = team.effectiveMaxPlayers !== undefined ? team.effectiveMaxPlayers : getTeamSquadLimit(team, settings);
 
               return (
                 <button
@@ -180,7 +182,9 @@ export default function TeamsPortalClient({ teams = [], players = [], settings =
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
                     <span className="font-mono text-xs font-bold text-slate-700">{team.shortCode || "GPL"}</span>
                     <span>•</span>
-                    <span className="text-[#059669] font-bold">{squadCount}/15</span>
+                    <span className="text-[#059669] font-bold">
+                      {teamLimit !== null ? `${squadCount}/${teamLimit}` : `${squadCount} Players`}
+                    </span>
                   </div>
                   <div className="text-[10px] font-mono font-bold text-emerald-700 mt-0.5">
                     {Math.round(((team.remainingPurse !== undefined ? team.remainingPurse : (team.initialPurse || 10000000) - (team.spentPurse || 0))) / 100000)}L left
@@ -281,7 +285,11 @@ export default function TeamsPortalClient({ teams = [], players = [], settings =
                 <div className="space-y-0.5">
                   <span className="text-[10px] uppercase font-bold text-slate-400 block">Squad</span>
                   <div className="font-mono font-bold text-[#059669] text-xs sm:text-sm">
-                    {displayPlayers.length} / 15 Max
+                    {(() => {
+                      const currentTotal = players.filter((p) => p.teamId === currentTeam.id).length;
+                      const currentLimit = currentTeam.effectiveMaxPlayers !== undefined ? currentTeam.effectiveMaxPlayers : getTeamSquadLimit(currentTeam, settings);
+                      return currentLimit !== null ? `${currentTotal} / ${currentLimit} Max` : `${currentTotal} (Dynamic)`;
+                    })()}
                   </div>
                 </div>
 

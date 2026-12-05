@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import { verifyAuthCookie } from "@/lib/auth";
 import { connectToDatabase, MongoSetting, MongoTeam, MongoAward } from "@/lib/mongodb";
 import { INITIAL_SETTINGS } from "@/lib/constants";
@@ -38,8 +39,19 @@ export async function POST(request) {
   try {
     await connectToDatabase();
     const body = await request.json();
+    const applySquadPolicyToAllTeams = Boolean(body._applySquadPolicyToAllTeams);
+    const cleanBody = { ...body };
+    delete cleanBody._applySquadPolicyToAllTeams;
+
     const existing = await MongoSetting.findOne({ key: "global_settings" }).lean();
-    const merged = { ...INITIAL_SETTINGS, ...(existing?.value || {}), ...body };
+    const merged = { ...INITIAL_SETTINGS, ...(existing?.value || {}), ...cleanBody };
+
+    if (cleanBody.defaultTeamMaxPlayers !== undefined) {
+      merged.defaultTeamMaxPlayers = Math.max(1, parseInt(cleanBody.defaultTeamMaxPlayers, 10) || 15);
+    }
+    if (cleanBody.dynamicTeamSize !== undefined) {
+      merged.dynamicTeamSize = Boolean(cleanBody.dynamicTeamSize);
+    }
 
     await MongoSetting.findOneAndUpdate(
       { key: "global_settings" },
@@ -47,20 +59,33 @@ export async function POST(request) {
       { upsert: true }
     );
 
-    // Sync team default purse across all franchise teams if purse was updated
-    if (body.defaultTeamPurse !== undefined) {
-      const newPurse = Number(body.defaultTeamPurse) || 10000000;
+    // Sync team default purse across all franchise teams only if defaultTeamPurse actually changed
+    if (
+      cleanBody.defaultTeamPurse !== undefined &&
+      Number(cleanBody.defaultTeamPurse) !== Number(existing?.value?.defaultTeamPurse)
+    ) {
+      const newPurse = Number(cleanBody.defaultTeamPurse) || 10000000;
       await MongoTeam.updateMany({}, { $set: { initialPurse: newPurse } }).catch(() => {});
     }
 
+    // Optionally reset individual team limits so every team inherits the updated global policy
+    if (applySquadPolicyToAllTeams) {
+      await MongoTeam.updateMany({}, { $set: { maxPlayers: null } }).catch(() => {});
+    }
+
     // Sync awards badge if maxCapacity was updated
-    if (body.maxCapacity !== undefined) {
-      const newCap = Number(body.maxCapacity) || 200;
+    if (cleanBody.maxCapacity !== undefined) {
+      const newCap = Number(cleanBody.maxCapacity) || 200;
       await MongoAward.updateOne(
         { title: /\d+\s*Players/i },
         { $set: { title: `${newCap} Players` } }
       ).catch(() => {});
     }
+
+    try {
+      revalidatePath("/");
+      revalidatePath("/teams");
+    } catch {}
 
     return NextResponse.json({ success: true, settings: merged }, { headers: NO_CACHE_HEADERS });
   } catch (e) {

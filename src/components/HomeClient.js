@@ -42,7 +42,7 @@ export default function HomeClient({ teams, rules, faqs, awards, settings, stats
       <PrizesSection stats={stats} settings={settings} awards={awards} />
 
       {/* 10 Tournament Franchises & Squads */}
-      <TeamsGrid teams={teams} />
+      <TeamsGrid teams={teams} settings={settings} />
 
       {/* Official Rules & Regulations */}
       <RulesSection rules={rules} rulesPosterUrl={settings?.rulesPosterUrl} />

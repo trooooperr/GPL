@@ -9,6 +9,8 @@ export const INITIAL_SETTINGS = {
   maxCapacity: 200,
   totalDraftPlayers: 150,
   defaultTeamPurse: 10000000,
+  defaultTeamMaxPlayers: 15,
+  dynamicTeamSize: false,
   registrationOpen: true,
   tournamentTitle: "Goregaon Premier League - Radhe Radhe Chashak",
   venue: "Sambhaji Maidan, Goregaon Purv Vidhan Sabha, Mumbai",
@@ -48,7 +50,7 @@ export const INITIAL_FAQS = [
   },
   {
     q: "How does the Player Auction & Franchise Draft work?",
-    a: "All approved players enter the official GPL Auction Pool. The 10 tournament franchise owners will bid on approved players in a live draft to assemble balanced 15-player tournament squads."
+    a: "All approved players enter the official GPL Auction Pool. The 10 tournament franchise owners will bid on approved players in a live draft to assemble competitive tournament squads."
   },
   {
     q: "What tournament kit will players receive?",
@@ -244,3 +246,34 @@ export const INITIAL_TEAMS = [
     "members": []
   }
 ];
+
+/**
+ * Resolves the effective maximum player count allowed for a franchise team.
+ * Returns null when the squad size is dynamic / unlimited (no fixed cap),
+ * or a positive integer when a fixed limit applies.
+ *
+ * Team-level override (`team.maxPlayers`):
+ * - `0` => Dynamic / unlimited for this team (returns null)
+ * - `> 0` => Explicit custom cap for this team
+ * - `null` / `undefined` => Inherits global settings:
+ *     - `settings.dynamicTeamSize === true` => Unlimited (returns null)
+ *     - Otherwise => `settings.defaultTeamMaxPlayers` (defaults to 15)
+ */
+export function getTeamSquadLimit(team, settings) {
+  const teamVal = team?.maxPlayers;
+  if (teamVal !== null && teamVal !== undefined && teamVal !== "") {
+    const parsedTeam = Number(teamVal);
+    if (!isNaN(parsedTeam)) {
+      if (parsedTeam <= 0) return null;
+      return parsedTeam;
+    }
+  }
+  if (settings?.dynamicTeamSize === true) {
+    return null;
+  }
+  const parsedDefault = Number(settings?.defaultTeamMaxPlayers);
+  if (!isNaN(parsedDefault) && parsedDefault > 0) {
+    return parsedDefault;
+  }
+  return 15;
+}

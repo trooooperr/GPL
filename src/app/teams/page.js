@@ -4,7 +4,7 @@ import {
   MongoRegistration,
   MongoSetting
 } from "@/lib/mongodb";
-import { INITIAL_TEAMS, INITIAL_SETTINGS } from "@/lib/constants";
+import { INITIAL_TEAMS, INITIAL_SETTINGS, getTeamSquadLimit } from "@/lib/constants";
 import TeamsPortalClient from "@/components/TeamsPortalClient";
 
 export const revalidate = 300;
@@ -76,11 +76,24 @@ export default async function TeamsPage({ searchParams }) {
 
     teams = rawTeams.map((t) => {
       const initialPurse = typeof t.initialPurse === "number" ? t.initialPurse : defaultPurse;
-      const teamMembers = (t.members || [])
-        .map((mid) => regs.find((r) => r.id === mid))
-        .filter(Boolean);
+      const memberMap = new Map();
+      (t.members || []).forEach((mid) => {
+        const found = regs.find((r) => r.id === mid);
+        if (found) memberMap.set(found.id, found);
+      });
+      regs.forEach((r) => {
+        if (r.teamId === t.id) memberMap.set(r.id, r);
+      });
+      const teamMembers = Array.from(memberMap.values());
       const spentPurse = teamMembers.reduce((sum, m) => sum + (Number(m.soldPrice) || 0), 0);
       const remainingPurse = Math.max(0, initialPurse - spentPurse);
+      const normalizedMaxPlayers =
+        t.maxPlayers === 0
+          ? 0
+          : typeof t.maxPlayers === "number" && !isNaN(t.maxPlayers) && t.maxPlayers > 0
+          ? t.maxPlayers
+          : null;
+      const effectiveMaxPlayers = getTeamSquadLimit({ ...t, maxPlayers: normalizedMaxPlayers }, settings);
 
       return {
         id: t.id,
@@ -95,7 +108,9 @@ export default async function TeamsPage({ searchParams }) {
         initialPurse,
         spentPurse,
         remainingPurse,
-        members: t.members || []
+        maxPlayers: normalizedMaxPlayers,
+        effectiveMaxPlayers,
+        members: teamMembers.map((m) => m.id)
       };
     });
   } catch (err) {
