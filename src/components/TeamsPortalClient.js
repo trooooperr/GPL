@@ -288,7 +288,7 @@ export default function TeamsPortalClient({ teams = [], players = [], settings =
                     {(() => {
                       const currentTotal = players.filter((p) => p.teamId === currentTeam.id).length;
                       const currentLimit = currentTeam.effectiveMaxPlayers !== undefined ? currentTeam.effectiveMaxPlayers : getTeamSquadLimit(currentTeam, settings);
-                      return currentLimit !== null ? `${currentTotal} / ${currentLimit} Max` : `${currentTotal} (Dynamic)`;
+                      return currentLimit !== null ? `${currentTotal} / ${currentLimit} Max` : `${currentTotal} Players`;
                     })()}
                   </div>
                 </div>
