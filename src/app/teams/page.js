@@ -39,11 +39,48 @@ export default async function TeamsPage({ searchParams }) {
 
     const [mongoTeams, mongoRegs, settingDoc] = await Promise.all([
       MongoTeam.find().lean(),
-      MongoRegistration.find(
-        { $or: [{ teamId: { $exists: true, $ne: null, $ne: "" } }, { paymentStatus: "Approved" }] },
-        "id regNumber name speciality ward tshirtSize trackSize paymentStatus photoUrl teamId soldPrice"
+      MongoRegistration.aggregate([
+        { $match: { $or: [{ teamId: { $exists: true, $ne: null, $ne: "" } }, { paymentStatus: "Approved" }] } },
+        {
+          $project: {
+            id: 1,
+            regNumber: 1,
+            name: 1,
+            speciality: 1,
+            ward: 1,
+            tshirtSize: 1,
+            trackSize: 1,
+            paymentStatus: 1,
+            teamId: 1,
+            soldPrice: 1,
+            hasPhoto: { $gt: [{ $strLenCP: { $ifNull: ["$photoUrl", ""] } }, 50] },
+            externalPhoto: {
+              $cond: [
+                {
+                  $or: [
+                    { $regexMatch: { input: { $ifNull: ["$photoUrl", ""] }, regex: "^http" } },
+                    { $regexMatch: { input: { $ifNull: ["$photoUrl", ""] }, regex: "^/" } }
+                  ]
+                },
+                "$photoUrl",
+                null
+              ]
+            }
+          }
+        }
+      ]),
+      MongoSetting.findOne(
+        { key: "global_settings" },
+        {
+          "value.bannerUrl": 0,
+          "value.rulesPosterUrl": 0,
+          "value.aboutPhotos": 0,
+          "value.qrCodeImage": 0,
+          "value.rules": 0,
+          "value.adminPassword": 0,
+          "value.adminUsername": 0
+        }
       ).lean(),
-      MongoSetting.findOne({ key: "global_settings" }).lean(),
     ]);
 
     if (settingDoc && settingDoc.value) {
@@ -52,8 +89,10 @@ export default async function TeamsPage({ searchParams }) {
 
     const regs = (mongoRegs || []).map((r) => {
       let photoUrl = "/images/avatar-placeholder.svg";
-      if (r.photoUrl && !r.photoUrl.includes("placeholder")) {
-        photoUrl = r.photoUrl.startsWith("data:") ? `/api/player-photo?id=${r.id}&v=5` : r.photoUrl;
+      if (r.externalPhoto && !r.externalPhoto.includes("placeholder")) {
+        photoUrl = r.externalPhoto;
+      } else if (r.hasPhoto) {
+        photoUrl = `/api/player-photo?id=${r.id}&v=5`;
       }
       return {
         id: r.id,

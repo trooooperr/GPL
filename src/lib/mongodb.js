@@ -31,8 +31,8 @@ export async function connectToDatabase() {
     bufferCommands: false, // In serverless, fail fast instead of hanging/buffering
     serverSelectionTimeoutMS: 5000, // 5s for Vercel serverless
     connectTimeoutMS: 5000,
-    socketTimeoutMS: 20000,
-    maxPoolSize: 1, // Crucial for Vercel serverless: exactly 1 connection per lambda prevents multiplying connections
+    socketTimeoutMS: 30000,
+    maxPoolSize: 3, // Small bounded pool allows Promise.all concurrency without multiplying Atlas connections
     minPoolSize: 0, // Never keep idle connections open
     maxIdleTimeMS: 5000, // Drop idle connections after 5s so Atlas connection count doesn't stack up
   };

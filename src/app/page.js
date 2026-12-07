@@ -59,24 +59,46 @@ export default async function Home() {
       faqDoc,
       awardDoc,
       settingDoc,
-      totalCount,
-      approvedCount,
-      rejectedCount,
-      pendingCount
+      statusCounts
     ] = await Promise.all([
       MongoTeam.find().lean(),
-      MongoRegistration.find(
-        { paymentStatus: "Approved" },
-        "id regNumber name speciality ward tshirtSize trackSize paymentStatus photoUrl teamId soldPrice"
-      ).lean(),
+      MongoRegistration.aggregate([
+        { $match: { $or: [{ teamId: { $exists: true, $ne: null, $ne: "" } }, { paymentStatus: "Approved" }] } },
+        {
+          $project: {
+            id: 1,
+            regNumber: 1,
+            name: 1,
+            speciality: 1,
+            ward: 1,
+            tshirtSize: 1,
+            trackSize: 1,
+            paymentStatus: 1,
+            teamId: 1,
+            soldPrice: 1,
+            hasPhoto: { $gt: [{ $strLenCP: { $ifNull: ["$photoUrl", ""] } }, 50] },
+            externalPhoto: {
+              $cond: [
+                {
+                  $or: [
+                    { $regexMatch: { input: { $ifNull: ["$photoUrl", ""] }, regex: "^http" } },
+                    { $regexMatch: { input: { $ifNull: ["$photoUrl", ""] }, regex: "^/" } }
+                  ]
+                },
+                "$photoUrl",
+                null
+              ]
+            }
+          }
+        }
+      ]),
       MongoRule.findOne().lean(),
       MongoFaq.findOne().lean(),
       MongoAward.findOne().lean(),
       MongoSetting.findOne({ key: "global_settings" }).lean(),
-      MongoRegistration.countDocuments().catch(() => 0),
-      MongoRegistration.countDocuments({ paymentStatus: "Approved" }).catch(() => 0),
-      MongoRegistration.countDocuments({ paymentStatus: "Rejected" }).catch(() => 0),
-      MongoRegistration.countDocuments({ paymentStatus: "Pending" }).catch(() => 0)
+      MongoRegistration.aggregate([
+        { $group: { _id: "$paymentStatus", count: { $sum: 1 } } }
+      ]).catch(() => [])
     ]);
 
     if (settingDoc && settingDoc.value) {
@@ -97,8 +119,10 @@ export default async function Home() {
 
     const regs = (mongoRegs || []).map((r) => {
       let photoUrl = "/images/avatar-placeholder.svg";
-      if (r.photoUrl && !r.photoUrl.includes("placeholder")) {
-        photoUrl = r.photoUrl.startsWith("data:") ? `/api/player-photo?id=${r.id}&v=5` : r.photoUrl;
+      if (r.externalPhoto && !r.externalPhoto.includes("placeholder")) {
+        photoUrl = r.externalPhoto;
+      } else if (r.hasPhoto) {
+        photoUrl = `/api/player-photo?id=${r.id}&v=5`;
       }
       return {
         id: r.id,
@@ -167,10 +191,21 @@ export default async function Home() {
       };
     });
 
-    const total = totalCount || regs.length;
-    const approved = approvedCount || regs.length;
-    const rejected = rejectedCount || 0;
-    const pending = pendingCount || 0;
+    let total = 0;
+    let approved = 0;
+    let rejected = 0;
+    let pending = 0;
+    (statusCounts || []).forEach((c) => {
+      const cnt = c.count || 0;
+      total += cnt;
+      if (c._id === "Approved") approved = cnt;
+      else if (c._id === "Rejected") rejected = cnt;
+      else if (c._id === "Pending") pending = cnt;
+    });
+    if (total === 0 && regs.length > 0) {
+      total = regs.length;
+      approved = regs.length;
+    }
     const totalTeamsCount = teams.length || 10;
     const cap = settings.maxCapacity || 200;
 

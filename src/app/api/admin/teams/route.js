@@ -29,11 +29,21 @@ function safeRevalidatePublic() {
   } catch {}
 }
 
+const LIGHT_SETTINGS_PROJECTION = {
+  "value.bannerUrl": 0,
+  "value.rulesPosterUrl": 0,
+  "value.aboutPhotos": 0,
+  "value.qrCodeImage": 0,
+  "value.rules": 0,
+  "value.adminPassword": 0,
+  "value.adminUsername": 0
+};
+
 async function getPopulatedTeams() {
   const [mongoTeams, mongoRegs, settingDoc] = await Promise.all([
     MongoTeam.find().lean(),
     MongoRegistration.find({}, "id name speciality ward tshirtSize soldPrice teamId").lean(),
-    MongoSetting.findOne({ key: "global_settings" }).lean()
+    MongoSetting.findOne({ key: "global_settings" }, LIGHT_SETTINGS_PROJECTION).lean()
   ]);
 
   let rawTeams = mongoTeams;
@@ -146,7 +156,7 @@ export async function POST(request) {
 
         const [targetTeam, settingDoc, currentCount] = await Promise.all([
           MongoTeam.findOne({ id: teamId }).lean(),
-          MongoSetting.findOne({ key: "global_settings" }).lean(),
+          MongoSetting.findOne({ key: "global_settings" }, LIGHT_SETTINGS_PROJECTION).lean(),
           MongoRegistration.countDocuments({ teamId, id: { $nin: eligibleIds } })
         ]);
         const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
@@ -187,7 +197,7 @@ export async function POST(request) {
           const [playerDoc, targetTeam, settingDoc, activeCount] = await Promise.all([
             MongoRegistration.findOne({ id: playerId }, "paymentStatus").lean(),
             MongoTeam.findOne({ id: teamId }).lean(),
-            MongoSetting.findOne({ key: "global_settings" }).lean(),
+            MongoSetting.findOne({ key: "global_settings" }, LIGHT_SETTINGS_PROJECTION).lean(),
             MongoRegistration.countDocuments({ teamId, id: { $ne: playerId } })
           ]);
 

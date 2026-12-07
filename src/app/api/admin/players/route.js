@@ -98,7 +98,10 @@ async function getCalculatedStats(playersList, teamsCount = 10) {
     const [regs, tCount, settingDoc] = await Promise.all([
       Array.isArray(playersList) ? Promise.resolve(playersList) : MongoRegistration.find({}, "paymentStatus").lean().exec().catch(() => []),
       MongoTeam.countDocuments().exec().catch(() => 10),
-      MongoSetting.findOne({ key: "global_settings" }).lean().catch(() => null)
+      MongoSetting.findOne(
+        { key: "global_settings" },
+        { "value.bannerUrl": 0, "value.rulesPosterUrl": 0, "value.aboutPhotos": 0, "value.qrCodeImage": 0, "value.rules": 0, "value.adminPassword": 0, "value.adminUsername": 0 }
+      ).lean().catch(() => null)
     ]);
 
     playersList = Array.isArray(regs) ? regs : [];
@@ -335,7 +338,10 @@ export async function POST(request) {
 
         const [team, settingDoc, activeCount] = await Promise.all([
           MongoTeam.findOne({ id: teamId }).lean(),
-          MongoSetting.findOne({ key: "global_settings" }).lean(),
+          MongoSetting.findOne(
+            { key: "global_settings" },
+            { "value.bannerUrl": 0, "value.rulesPosterUrl": 0, "value.aboutPhotos": 0, "value.qrCodeImage": 0, "value.rules": 0, "value.adminPassword": 0, "value.adminUsername": 0 }
+          ).lean(),
           MongoRegistration.countDocuments({ teamId, id: { $ne: id } })
         ]);
         const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };

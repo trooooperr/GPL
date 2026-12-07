@@ -16,7 +16,17 @@ export async function GET() {
         { $group: { _id: "$paymentStatus", count: { $sum: 1 } } }
       ]),
       MongoTeam.countDocuments(),
-      MongoSetting.findOne({ key: "global_settings" }).lean(),
+      MongoSetting.findOne(
+        { key: "global_settings" },
+        {
+          "value.bannerUrl": 0,
+          "value.rulesPosterUrl": 0,
+          "value.aboutPhotos": 0,
+          "value.qrCodeImage": 0,
+          "value.adminPassword": 0,
+          "value.adminUsername": 0
+        }
+      ).lean(),
     ]);
 
     const settings = { ...INITIAL_SETTINGS, ...(settingDoc?.value || {}) };
